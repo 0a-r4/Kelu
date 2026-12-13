@@ -1,0 +1,9 @@
+{
+    "aliases": {
+        "transform": "@std/commands/transform/types",
+        "os": "./src/system/os",
+        "lint": "@std/commands/lint/types",
+        "std": "~/.lute/typedefs/1.0.1/std",
+        "lute": "~/.lute/typedefs/1.0.1/lute"
+    }
+}

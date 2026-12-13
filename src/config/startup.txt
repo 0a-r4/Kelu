@@ -1,0 +1,5 @@
+# OS Boot Startup Configuration
+# List one background app path per line (e.g. app/daemon.luau or bin/service.luau).
+# Lines starting with # and blank lines are ignored.
+logger
+
