@@ -1130,6 +1130,9 @@ function SyscallBridge.createOS(self: SyscallBridge): OSAPI
 	local osApi: OSAPI
 	osApi = {
 		name = Kernel.OS_NAME,
+		version = function(): string
+			return Kernel.VERSION
+		end,
 		writeFile = writeFileImpl,
 
 		appendFile = function(path: string, content: string): (boolean, string?)

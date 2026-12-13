@@ -23,7 +23,8 @@ local Asm = require("../firmware/asm")
 local Kernel = {}
 
 Kernel.OS_NAME = "Kelu"
-Kernel.BOOT_BANNER = "[KERNEL] Kelu Booted.\n"
+Kernel.VERSION = "0.1.0"
+Kernel.BOOT_BANNER = string.format("[KERNEL] %s v%s Booted.\n", Kernel.OS_NAME, Kernel.VERSION)
 
 local KERNEL_BASE = 0x80000000
 local STACK_TOP = 0x800FFFF0

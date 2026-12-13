@@ -468,7 +468,7 @@ function Shell.runCommands(OS: OSAPI, commands: { string })
 end
 
 function Shell.runInteractive(OS: OSAPI)
-	OS.print("Kelu Shell (RISC-V Luau). Type 'help' for available commands.")
+	OS.print(string.format("%s v%s Shell (RISC-V Luau). Type 'help' for available commands.", OS.name, OS.version()))
 	local running = true
 	while running do
 		local prompt = "kelu:" .. OS.cwd() .. "> "

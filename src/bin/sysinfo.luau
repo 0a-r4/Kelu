@@ -24,6 +24,7 @@ end
 
 local lines: { string } = {
 	string.format("OS Name         : %s", OS.name),
+	string.format("OS Version      : %s", OS.version()),
 	"OS Architecture : RISC-V Virtual Hardware + Luau Kernel",
 	string.format("Uptime          : %.2f s", OS.uptime()),
 	string.format("Active Procs    : %d", #procs),

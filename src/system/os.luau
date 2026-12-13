@@ -14,6 +14,7 @@ export type DirEntry = {
 
 export type OS = {
 	read name: string,
+	read version: () -> string,
 	read writeFile: (filename: string, content: string) -> (number, string?),
 	read appendFile: (path: string, content: string) -> (boolean, string?),
 	read readFile: (filename: string) -> string?,
@@ -45,6 +46,9 @@ end
 
 local OS: OS = table.freeze({
 	name = "Kelu",
+	version = function(): string
+		return stubError("version")
+	end,
 	writeFile = function(_filename: string, _content: string): (number, string?)
 		stubError("writeFile")
 		return -1, nil
