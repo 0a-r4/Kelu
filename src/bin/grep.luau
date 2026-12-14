@@ -41,6 +41,10 @@ if type(filepath) == "string" and #filepath > 0 then
 		end
 	end
 else
+	if not OS.isPiped() then
+		OS.print("Usage: grep <pattern> [filepath]")
+		return
+	end
 	while true do
 		local line = OS.readLine()
 		if line == nil then

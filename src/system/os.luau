@@ -32,12 +32,17 @@ export type OS = {
 	read exec: (filename: string, ...any) -> (boolean, string?),
 	read sleep: (seconds: number) -> (),
 	read getpid: () -> number,
+	read isBackground: () -> boolean,
+	read isPiped: () -> boolean,
 	read ps: () -> { ProcessInfo },
 	read kill: (pid: number) -> boolean,
 	read spawn: (filename: string, isBackground: boolean?, ...any) -> (number?, string?),
 	read readLine: (prompt: string?) -> string?,
 	read runWithStdio: (fn: () -> (), stdinText: string?, captureStdout: boolean) -> string,
 	read uptime: () -> number,
+	read log: (level: string, tag: string, message: string) -> (),
+	read _drainLogs: () -> { string },
+	read _peekLogs: () -> { string },
 }
 
 local function stubError(methodName: string): never
@@ -110,6 +115,12 @@ local OS: OS = table.freeze({
 	getpid = function(): number
 		return stubError("getpid")
 	end,
+	isBackground = function(): boolean
+		return stubError("isBackground")
+	end,
+	isPiped = function(): boolean
+		return stubError("isPiped")
+	end,
 	ps = function(): { ProcessInfo }
 		return stubError("ps")
 	end,
@@ -128,6 +139,15 @@ local OS: OS = table.freeze({
 	end,
 	uptime = function(): number
 		return stubError("uptime")
+	end,
+	log = function(_level: string, _tag: string, _message: string)
+		stubError("log")
+	end,
+	_drainLogs = function(): { string }
+		return stubError("_drainLogs")
+	end,
+	_peekLogs = function(): { string }
+		return stubError("_peekLogs")
 	end,
 })
 

@@ -7,9 +7,9 @@ local TUI = (require :: any)("./tui") :: {
 	divider: (width: number?) -> (),
 }
 
-local MAX_RAMFS_SLOTS = 32
+local MAX_RAMFS_SLOTS = 256
 local MAX_FILE_BYTES = 16384
-local TOTAL_DISK_BYTES = MAX_RAMFS_SLOTS * MAX_FILE_BYTES
+local TOTAL_DISK_BYTES = 2097152 -- 2 MB (2 * 1024 * 1024)
 
 local procs = OS.ps()
 local files = OS.listFiles()

@@ -10,8 +10,8 @@ local TUI = (require :: any)("./tui") :: {
 local cmdLines: { string } = {
 	"help                  - Show shell commands & apps",
 	"pwd                   - Print current working directory",
-	"cd [path]             - Change directory (default: ~)",
-	"ls [path]             - List directory contents",
+	"cd [path]             - Change directory (default: /home)",
+	"ls [-a] [path]        - List directory contents",
 	"mkdir <path>          - Create a new directory",
 	"rmdir <path>          - Remove an empty directory",
 	"rm [-r] <path>        - Delete a file (or directory with -r)",
@@ -41,10 +41,10 @@ local binApps = filterLuau(OS.listFiles("bin"))
 if #binApps == 0 then
 	table.insert(binApps, "(none)")
 end
-TUI.box("Built-in Apps (src/bin/)", binApps)
+TUI.box("Built-in Apps (/bin/)", binApps)
 
 local userApps = filterLuau(OS.listFiles("app"))
 if #userApps == 0 then
 	table.insert(userApps, "(none)")
 end
-TUI.box("User Apps (.cache/app/)", userApps)
+TUI.box("User Apps (/home/app/)", userApps)

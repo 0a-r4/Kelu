@@ -2,13 +2,13 @@
 
 -- Memory Map:
 --   0x80000000+            : Kernel code & .rodata
---   0x80010000..0x800908FF : RAMFS Table (32 slots * 16456 bytes = 526,592 bytes)
+--   0x80010000..0x804147FF : RAMFS Table (256 slots * 16456 bytes = 4,212,736 bytes)
 --     Slot Layout (16456B):
 --       [0]          (1B)    : used flag (0 = free, 1 = used)
 --       [4..7]       (4B)    : file content length (uint32)
 --       [8..71]      (64B)   : filename (null-terminated ASCII)
 --       [72..16455]  (16384B): file data
---   0x800FFFF0             : Initial Kernel Stack Pointer (sp)
+--   0x807FFFF0             : Initial Kernel Stack Pointer (sp)
 --   0x10000000             : UART TX (byte write)
 --   0x20000000..0x20004FFF : Host-Guest Bridge Mailbox
 --     0x20000000 (4B)    : STATUS (1 = host request, 2 = kernel done)
@@ -23,17 +23,17 @@ local Asm = require("../firmware/asm")
 local Kernel = {}
 
 Kernel.OS_NAME = "Kelu"
-Kernel.VERSION = "0.1.0"
+Kernel.VERSION = "0.1.1"
 Kernel.BOOT_BANNER = string.format("[KERNEL] %s v%s Booted.\n", Kernel.OS_NAME, Kernel.VERSION)
 
 local KERNEL_BASE = 0x80000000
-local STACK_TOP = 0x800FFFF0
+local STACK_TOP = 0x807FFFF0
 local UART_BASE = 0x10000000
 local BRIDGE_BASE = 0x20000000
 local DISK_CMD_ADDR = 0x30000000
 local RAMFS_BASE = 0x80010000
 local SLOT_SIZE = 16456
-local MAX_SLOTS = 32
+local MAX_SLOTS = 256
 local MAX_DATA_SIZE = 16384
 
 function Kernel.buildKernel(): buffer

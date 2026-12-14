@@ -36,7 +36,7 @@ local Bus = {}
 Bus.__index = Bus
 
 local RAM_BASE = 0x80000000
-local DEFAULT_RAM_SIZE = 1024 * 1024 -- 1 MiB
+local DEFAULT_RAM_SIZE = 8 * 1024 * 1024 -- 8 MiB
 local UART_ADDR = 0x10000000
 local BRIDGE_BASE = 0x20000000
 local BRIDGE_SIZE = 0x5000 -- 20 KiB (0x20000000 ~ 0x20004FFF)
@@ -50,7 +50,7 @@ local DISK_CMD_SYNC_WRITE = 1
 local DISK_CMD_SYNC_DELETE = 2
 
 local RAMFS_SLOT_SIZE = 16456 -- 72B header + 16384B data
-local RAMFS_MAX_SLOTS = 32
+local RAMFS_MAX_SLOTS = 256
 local RAMFS_MAX_NAME = 64
 local RAMFS_MAX_DATA = 16384
 local DEFAULT_CACHE_DIR = ".cache"

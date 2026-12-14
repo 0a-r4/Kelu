@@ -26,6 +26,7 @@ export type HostAdapter = {
 	waitTask: (seconds: number) -> (),
 	cancelTask: (handle: any) -> (),
 	clock: () -> number,
+	exit: ((code: number?) -> ())?,
 
 	-- Dynamic Luau Compilation & AST
 	compile: (code: string) -> any,
@@ -144,6 +145,10 @@ local LuteAdapter: HostAdapter = {
 
 	clock = function(): number
 		return os.clock()
+	end,
+
+	exit = function(code: number?)
+		process.exit(code or 0)
 	end,
 
 	compile = function(code: string): any

@@ -5,14 +5,18 @@ local CPU = require("../firmware/cpu")
 local LuteAdapter = require("../firmware/lute_adapter")
 local Kernel = require("./kernel")
 local OS = require("./os")
+local HostFsDriver = require("./host_fs_driver")
+local VFS = require("./vfs")
 
 export type OSAPI = OS.OS
 export type ProcessInfo = OS.ProcessInfo
 export type DirEntry = OS.DirEntry
 export type HostAdapter = LuteAdapter.HostAdapter
+export type StorageDriver = HostFsDriver.StorageDriver
 
 export type BridgeConfig = {
 	adapter: HostAdapter?,
+	fsDriver: StorageDriver?,
 	srcDir: string?,
 	onPrint: ((...any) -> ())?,
 	onReadLine: ((prompt: string?) -> string)?,
@@ -45,6 +49,7 @@ type Process = {
 	wakeupTime: number?,
 	pendingInputPrompt: string?,
 	isBackground: boolean,
+	isPiped: boolean,
 	isSandboxed: boolean,
 	resumeArgs: { any },
 	parentWaiterPid: number?,
@@ -59,6 +64,8 @@ export type SyscallBridge = {
 	bus: Bus.Bus,
 	cpu: CPU.CPU,
 	adapter: HostAdapter,
+	fsDriver: StorageDriver,
+	vfs: VFS.VFS,
 	srcDir: string,
 	onPrint: (...any) -> (),
 	onReadLine: (prompt: string?) -> string,
@@ -71,9 +78,13 @@ export type SyscallBridge = {
 	createSandboxEnv: (self: SyscallBridge, osApi: OSAPI?) -> { [string]: any },
 	spawnApp: (self: SyscallBridge, fn: (...any) -> ...any, ...any) -> thread,
 	runScript: (self: SyscallBridge, codeString: string, chunkName: string?, ...any) -> (boolean, string?),
-	runStartupApps: (self: SyscallBridge, osApi: OSAPI?) -> (),
+	runStartupApps: (self: SyscallBridge, osApi: OSAPI?) -> { { name: string, pid: number } },
 	pushStdin: (self: SyscallBridge, line: string) -> (),
 	pushStdinEof: (self: SyscallBridge, reason: string?) -> (),
+	log: (self: SyscallBridge, level: string?, tag: string, message: string, timestampOverride: number?) -> (),
+	_drainLogs: (self: SyscallBridge) -> { string },
+	_peekLogs: (self: SyscallBridge) -> { string },
+	shutdown: (self: SyscallBridge) -> (),
 	run: (self: SyscallBridge) -> (),
 }
 
@@ -88,8 +99,37 @@ local BRIDGE_RET_VAL = 0x2000000C
 local BRIDGE_NAME_BUF = 0x20000100
 local BRIDGE_DATA_BUF = 0x20000200
 
-local MAX_NAME_LEN = 64
-local MAX_DATA_LEN = 16384
+local MAX_NAME_LEN = VFS.MAX_NAME_LEN
+local MAX_DATA_LEN = VFS.MAX_DATA_LEN
+local MAX_RING_LOGS = 128
+
+local ALLOWED_LOG_LEVELS: { [string]: boolean } = {
+	DEBUG = true,
+	INFO = true,
+	WARN = true,
+	ERROR = true,
+	EVENT = true,
+	HEARTBEAT = true,
+}
+
+type LogEntry = {
+	timestamp: number,
+	level: string,
+	tag: string,
+	message: string,
+}
+
+local function formatLogTimestamp(seconds: number): string
+	local total = math.max(0, math.floor(seconds))
+	local hrs = math.floor(total / 3600)
+	local mins = math.floor((total % 3600) / 60)
+	local secs = total % 60
+	return string.format("%02d:%02d:%02d", hrs, mins, secs)
+end
+
+local function formatLogEntry(entry: LogEntry): string
+	return string.format("[%s] [%s] [%s] %s", formatLogTimestamp(entry.timestamp), entry.level, entry.tag, entry.message)
+end
 
 local STATUS_IDLE = 0
 local STATUS_REQUEST = 1
@@ -196,206 +236,12 @@ local function instrumentWatchdog(adapter: HostAdapter, code: string): string
 	return result
 end
 
-local READONLY_PREFIXES = { "bin/", "lib/", "config/", "src/" }
-local READONLY_ERR = "Permission denied (read-only system directory)"
-
 local RAMFS_SUBDIRS: { [string]: boolean } = {
 	app = true,
 	data = true,
 	log = true,
 	tmp = true,
 }
-
-local function normalizeSystemPath(filename: string): string?
-	if #filename == 0 then
-		return nil
-	end
-	if string.find(filename, "\\", 1, true) ~= nil or string.find(filename, "..", 1, true) ~= nil or string.find(filename, "\0", 1, true) ~= nil then
-		return nil
-	end
-	local trimmed = if string.sub(filename, 1, 1) == "/" then string.sub(filename, 2) else filename
-	if string.sub(trimmed, 1, 4) == "src/" then
-		trimmed = string.sub(trimmed, 5)
-	end
-	for _, prefix in READONLY_PREFIXES do
-		if prefix ~= "src/" and string.sub(trimmed, 1, #prefix) == prefix then
-			local rest = string.sub(trimmed, #prefix + 1)
-			if #rest > 0 and string.sub(rest, -1) ~= "/" then
-				return trimmed
-			end
-		end
-	end
-	return nil
-end
-
-type VfsZone = "root" | "src" | "cache" | "invalid"
-
-type VfsTarget = {
-	ok: boolean,
-	err: string?,
-	virtualPath: string,
-	zone: VfsZone,
-	hostPath: string?,
-	relCachePath: string?,
-	segments: { string },
-}
-
-local function pathToSegments(p: string): { string }
-	local segs: { string } = {}
-	if p == "" or p == "/" then
-		return segs
-	elseif p == "~" then
-		table.insert(segs, ".cache")
-		return segs
-	end
-	local rest = p
-	if string.sub(p, 1, 2) == "~/" then
-		table.insert(segs, ".cache")
-		rest = string.sub(p, 3)
-	elseif string.sub(p, 1, 1) == "/" then
-		rest = string.sub(p, 2)
-	end
-	for tok in string.gmatch(rest, "[^/]+") do
-		table.insert(segs, tok)
-	end
-	return segs
-end
-
-local function buildVfsTargetFromSegments(bridge: any, segments: { string }): VfsTarget
-	if #segments == 0 then
-		return {
-			ok = true,
-			err = nil,
-			virtualPath = "/",
-			zone = "root",
-			hostPath = nil,
-			relCachePath = nil,
-			segments = segments,
-		}
-	elseif segments[1] == "src" then
-		local vPath = "/" .. table.concat(segments, "/")
-		local hPath = if #segments == 1 then bridge.srcDir else (bridge.srcDir .. "/" .. table.concat(segments, "/", 2))
-		return {
-			ok = true,
-			err = nil,
-			virtualPath = vPath,
-			zone = "src",
-			hostPath = hPath,
-			relCachePath = nil,
-			segments = segments,
-		}
-	elseif segments[1] == ".cache" then
-		local vPath = if #segments == 1 then "~" else ("~/" .. table.concat(segments, "/", 2))
-		local rel = if #segments == 1 then "" else table.concat(segments, "/", 2)
-		local hPath = if #segments == 1 then bridge._cacheDir else (bridge._cacheDir .. "/" .. rel)
-		return {
-			ok = true,
-			err = nil,
-			virtualPath = vPath,
-			zone = "cache",
-			hostPath = hPath,
-			relCachePath = rel,
-			segments = segments,
-		}
-	else
-		return {
-			ok = true,
-			err = nil,
-			virtualPath = "/" .. table.concat(segments, "/"),
-			zone = "invalid",
-			hostPath = nil,
-			relCachePath = nil,
-			segments = segments,
-		}
-	end
-end
-
-local function resolveVfsPath(bridge: any, cwd: string, rawPath: string): VfsTarget
-	if type(rawPath) ~= "string" then
-		return {
-			ok = false,
-			err = "Invalid path",
-			virtualPath = "",
-			zone = "invalid",
-			hostPath = nil,
-			relCachePath = nil,
-			segments = {},
-		}
-	end
-	if string.find(rawPath, "\\", 1, true) ~= nil or string.find(rawPath, "\0", 1, true) ~= nil then
-		return {
-			ok = false,
-			err = "Invalid path",
-			virtualPath = "",
-			zone = "invalid",
-			hostPath = nil,
-			relCachePath = nil,
-			segments = {},
-		}
-	end
-
-	local segments: { string }
-	local rest: string
-	if rawPath == "" or rawPath == "." then
-		segments = pathToSegments(cwd)
-		rest = ""
-	elseif rawPath == "~" then
-		segments = { ".cache" }
-		rest = ""
-	elseif string.sub(rawPath, 1, 2) == "~/" then
-		segments = { ".cache" }
-		rest = string.sub(rawPath, 3)
-	elseif string.sub(rawPath, 1, 1) == "/" then
-		segments = {}
-		rest = string.sub(rawPath, 2)
-	else
-		segments = pathToSegments(cwd)
-		rest = rawPath
-	end
-
-	for tok in string.gmatch(rest, "[^/]+") do
-		if tok == "." then
-			-- stay
-		elseif tok == ".." then
-			if #segments > 0 then
-				table.remove(segments)
-			end
-		else
-			table.insert(segments, tok)
-		end
-	end
-
-	return buildVfsTargetFromSegments(bridge, segments)
-end
-
-local function getParentHostPath(bridge: any, target: VfsTarget): string?
-	if target.zone ~= "cache" or #target.segments <= 1 then
-		return nil
-	end
-	if #target.segments == 2 then
-		return bridge._cacheDir
-	end
-	return bridge._cacheDir .. "/" .. table.concat(target.segments, "/", 2, #target.segments - 1)
-end
-
-local function isRamfsPath(relCachePath: string?): boolean
-	if relCachePath == nil or #relCachePath == 0 or #relCachePath >= MAX_NAME_LEN then
-		return false
-	end
-	local slashPos = string.find(relCachePath, "/", 1, true)
-	if slashPos == nil then
-		return true
-	end
-	local sub = string.sub(relCachePath, 1, slashPos - 1)
-	local rest = string.sub(relCachePath, slashPos + 1)
-	if not RAMFS_SUBDIRS[sub] then
-		return false
-	end
-	if #rest == 0 or string.find(rest, "/", 1, true) ~= nil then
-		return false
-	end
-	return true
-end
 
 local function resolveExecutable(osApi: OSAPI, filename: string): (string?, string)
 	local hasLuauExt = string.sub(filename, -5) == ".luau"
@@ -416,7 +262,7 @@ local function resolveExecutable(osApi: OSAPI, filename: string): (string?, stri
 		return nil, filename
 	end
 
-	-- Search order: current directory (./<app>.luau) -> ~/app/<app>.luau -> /src/bin/<app>.luau
+	-- Search order: current directory (./<app>.luau) -> /home/app/<app>.luau -> /bin/<app>.luau
 	local cwd = osApi.cwd()
 	local cwdPrefix = if cwd == "/" then "/" else (cwd .. "/")
 
@@ -431,25 +277,25 @@ local function resolveExecutable(osApi: OSAPI, filename: string): (string?, stri
 		end
 	end
 
-	local appCode = osApi.readFile("~/app/" .. withExt)
+	local appCode = osApi.readFile("/home/app/" .. withExt)
 	if appCode ~= nil then
-		return appCode, "~/app/" .. withExt
+		return appCode, "/home/app/" .. withExt
 	end
 	if not hasLuauExt then
-		local appRaw = osApi.readFile("~/app/" .. filename)
+		local appRaw = osApi.readFile("/home/app/" .. filename)
 		if appRaw ~= nil then
-			return appRaw, "~/app/" .. filename
+			return appRaw, "/home/app/" .. filename
 		end
 	end
 
-	local binCode = osApi.readFile("/src/bin/" .. withExt)
+	local binCode = osApi.readFile("/bin/" .. withExt)
 	if binCode ~= nil then
-		return binCode, "bin/" .. withExt
+		return binCode, "/bin/" .. withExt
 	end
 	if not hasLuauExt then
-		local binRaw = osApi.readFile("/src/bin/" .. filename)
+		local binRaw = osApi.readFile("/bin/" .. filename)
 		if binRaw ~= nil then
-			return binRaw, "bin/" .. filename
+			return binRaw, "/bin/" .. filename
 		end
 	end
 
@@ -558,17 +404,23 @@ function SyscallBridge.new(bus: Bus.Bus, cpu: CPU.CPU, config: BridgeConfig?): S
 		return line
 	end
 	local srcDir = cfg.srcDir or (adapter.getProjectRoot() .. "/src")
+	local fsDriver: StorageDriver = cfg.fsDriver or HostFsDriver.new(adapter)
+	local vfs = VFS.new({
+		driver = fsDriver,
+		srcDir = srcDir,
+		cacheDir = bus.cacheDir,
+	})
 	local systemDirCache: { [string]: { string } } = {}
 	local systemFileCache: { [string]: string } = {}
 	for _, sub in { "bin", "lib", "config" } do
-		local entries = adapter.fsListDirectory(srcDir .. "/" .. sub)
+		local entries = fsDriver:listDirectory(srcDir .. "/" .. sub)
 		local list: { string } = {}
 		if type(entries) == "table" then
 			for _, entry in entries do
 				if entry.type == "file" then
 					local relPath = sub .. "/" .. entry.name
 					table.insert(list, relPath)
-					local content = adapter.fsReadFile(srcDir .. "/" .. relPath)
+					local content = fsDriver:readFile(srcDir .. "/" .. relPath)
 					if content ~= nil then
 						systemFileCache[relPath] = content
 					end
@@ -582,9 +434,11 @@ function SyscallBridge.new(bus: Bus.Bus, cpu: CPU.CPU, config: BridgeConfig?): S
 		bus = bus,
 		cpu = cpu,
 		adapter = adapter,
+		fsDriver = fsDriver,
+		vfs = vfs,
 		srcDir = srcDir,
 		_cacheDir = bus.cacheDir,
-		_defaultCwd = "~",
+		_defaultCwd = "/home",
 		_systemDirCache = systemDirCache,
 		_systemFileCache = systemFileCache,
 		onPrint = cfg.onPrint or defaultPrint,
@@ -607,8 +461,72 @@ function SyscallBridge.new(bus: Bus.Bus, cpu: CPU.CPU, config: BridgeConfig?): S
 		_syscallQueue = {} :: { SyscallRequest },
 		_activeSyscall = nil :: PendingWait?,
 		_hostFsQueue = {} :: { { pid: number, fn: () -> ...any } },
+		_logRing = {} :: { LogEntry },
+		_diskWarnTriggered = false,
+		_shutdownRequested = false,
 	}, SyscallBridge)
 	return (self :: any) :: SyscallBridge
+end
+
+function SyscallBridge.log(self: SyscallBridge, level: string?, tag: string, message: string, timestampOverride: number?)
+	local anySelf: any = self
+	local normalizedLevel = "INFO"
+	if type(level) == "string" and #level > 0 then
+		local upper = string.upper(level)
+		if ALLOWED_LOG_LEVELS[upper] then
+			normalizedLevel = upper
+		end
+	end
+	local safeTag = if type(tag) == "string" and #tag > 0 then tag else "sys"
+	local safeMsg = if message ~= nil then tostring(message) else ""
+	local ts = if timestampOverride ~= nil then timestampOverride else (anySelf.adapter.clock() - anySelf._bootTime)
+
+	local ring: { LogEntry } = anySelf._logRing
+	if #ring >= MAX_RING_LOGS then
+		table.remove(ring, 1)
+	end
+	table.insert(ring, {
+		timestamp = ts,
+		level = normalizedLevel,
+		tag = safeTag,
+		message = safeMsg,
+	})
+end
+
+function SyscallBridge._peekLogs(self: SyscallBridge): { string }
+	local anySelf: any = self
+	local out: { string } = {}
+	for _, entry in anySelf._logRing :: { LogEntry } do
+		table.insert(out, formatLogEntry(entry))
+	end
+	return out
+end
+
+function SyscallBridge._drainLogs(self: SyscallBridge): { string }
+	local anySelf: any = self
+	local out = self:_peekLogs()
+	table.clear(anySelf._logRing)
+	return out
+end
+
+function SyscallBridge._checkDiskThreshold(self: any)
+	local usedSlots, usedBytes, overThreshold = self.vfs:checkDiskUsage(self.bus.ram, self.bus.ramSize)
+	if overThreshold and not self._diskWarnTriggered then
+		self._diskWarnTriggered = true
+		self:log(
+			"WARN",
+			"vfs",
+			string.format(
+				"Virtual disk usage exceeded 80%% (%d/%d slots, %d/%d B)",
+				usedSlots,
+				VFS.MAX_DISK_SLOTS,
+				usedBytes,
+				VFS.MAX_DISK_BYTES
+			)
+		)
+	elseif not overThreshold and self._diskWarnTriggered then
+		self._diskWarnTriggered = false
+	end
 end
 
 function SyscallBridge._writeMailboxRequest(self: any, req: SyscallRequest)
@@ -719,7 +637,11 @@ function SyscallBridge.createSandboxEnv(self: SyscallBridge, osApi: OSAPI?): { [
 			if loadingModules[libFilename] then
 				error("Circular dependency detected while requiring " .. tostring(moduleName))
 			end
-			local code = api.readFile(libFilename)
+			local anySelf: any = self
+			local code: string? = anySelf._systemFileCache[libFilename]
+			if code == nil then
+				code = anySelf.vfs.driver:readFile(anySelf.srcDir .. "/" .. libFilename)
+			end
 			if code == nil then
 				error("Library module not found: " .. libFilename)
 			end
@@ -779,12 +701,17 @@ function SyscallBridge.createSandboxEnv(self: SyscallBridge, osApi: OSAPI?): { [
 				error("Circular dependency detected while requiring " .. tostring(moduleName))
 			end
 
+			local anySelf: any = self
 			local code = api.readFile(filename)
 			if code == nil then
-				code = api.readFile("app/" .. filename)
+				code = api.readFile("/home/app/" .. filename)
 			end
 			if code == nil then
-				code = api.readFile("lib/" .. filename)
+				local libKey = "lib/" .. filename
+				code = anySelf._systemFileCache[libKey]
+				if code == nil then
+					code = anySelf.vfs.driver:readFile(anySelf.srcDir .. "/" .. libKey)
+				end
 			end
 			if code == nil then
 				error("Module not found in RAMFS or src/lib: " .. filename)
@@ -867,6 +794,15 @@ end
 
 function SyscallBridge.pushStdin(self: SyscallBridge, chunk: string)
 	local anySelf: any = self
+	if string.find(chunk, "\x0B", 1, true) ~= nil then
+		local fgPid: number? = anySelf:_getForegroundPid()
+		if fgPid ~= nil and fgPid > 1 then
+			anySelf:_handleCtrlK()
+		else
+			table.clear(anySelf.stdinQueue)
+		end
+		return
+	end
 	local normalized = string.gsub(chunk, "\r\n", "\n")
 	normalized = string.gsub(normalized, "\r", "\n")
 	local firstNl = string.find(normalized, "\n", 1, true)
@@ -930,7 +866,7 @@ function SyscallBridge._getCurrentCwd(self: any): string
 			return proc.cwd
 		end
 	end
-	return self._defaultCwd or "~"
+	return self._defaultCwd or "/home"
 end
 
 function SyscallBridge._setCurrentCwd(self: any, newCwd: string)
@@ -967,6 +903,7 @@ function SyscallBridge._registerProcess(
 		wakeupTime = nil,
 		pendingInputPrompt = nil,
 		isBackground = isBackground,
+		isPiped = false,
 		isSandboxed = isSandboxed,
 		resumeArgs = resumeArgs,
 		parentWaiterPid = parentWaiterPid,
@@ -1056,6 +993,23 @@ function SyscallBridge._killProcess(self: any, pid: number, reason: string?, mar
 	return true
 end
 
+function SyscallBridge._handleCtrlK(self: any): boolean
+	local fgPid: number? = self:_getForegroundPid()
+	if fgPid == nil or fgPid <= 1 then
+		table.clear(self.stdinQueue)
+		return false
+	end
+	local fgProc: Process? = self._processes[fgPid]
+	if fgProc == nil then
+		return false
+	end
+	local procName = fgProc.name
+	self.onPrint("^K")
+	self.onPrint(string.format("[Interrupted] PID %d (%s) terminated (Ctrl+K)", fgPid, procName))
+	self:log("WARN", "kernel", string.format("PID %d (%s) interrupted by user (Ctrl+K)", fgPid, procName))
+	return self:_killProcess(fgPid, "Interrupted by user (Ctrl+K)", "DEAD")
+end
+
 function SyscallBridge._compileSandboxedCode(self: any, codeString: string, chunkName: string, osApi: OSAPI): (boolean, (((() -> ()), ...any) -> ...any)?, string?)
 	local sandboxEnv = self:createSandboxEnv(osApi)
 	local instrumented = instrumentWatchdog(self.adapter, codeString)
@@ -1083,26 +1037,26 @@ function SyscallBridge.createOS(self: SyscallBridge): OSAPI
 	local bridge: any = self
 
 	local function writeFileImpl(filename: string, content: string): (number, string?)
-		if normalizeSystemPath(filename) ~= nil then
-			return -1, READONLY_ERR
-		end
-		local target = resolveVfsPath(bridge, bridge:_getCurrentCwd(), filename)
+		local target = bridge.vfs:resolvePath(bridge:_getCurrentCwd(), filename)
 		if not target.ok then
 			return -1, target.err
 		end
-		if target.zone == "src" then
-			return -1, READONLY_ERR
+		if target.zone == "unmapped" then
+			return -1, VFS.NOT_FOUND_ERR
 		end
-		if target.zone ~= "cache" or target.relCachePath == nil or target.relCachePath == "" or target.hostPath == nil then
-			return -1, "Permission denied (cannot write outside ~)"
+		if target.readOnly or target.zone ~= "rw" then
+			return -1, VFS.READONLY_ERR
+		end
+		if target.isMountRoot or target.relCachePath == nil or target.relCachePath == "" or target.hostPath == nil then
+			return -1, VFS.READONLY_ERR
 		end
 		local targetHost = target.hostPath :: string
-		local parentHost = getParentHostPath(bridge, target)
+		local parentHost = bridge.vfs:getParentHostPath(target)
 		if parentHost == nil then
 			return -1, "Parent directory does not exist"
 		end
 		local isTargetDir, isParentDir = bridge:_runHostFs(function(): (boolean, boolean)
-			return bridge.adapter.fsType(targetHost) == "dir", bridge.adapter.fsType(parentHost) == "dir"
+			return bridge.vfs.driver:getType(targetHost) == "dir", bridge.vfs.driver:getType(parentHost) == "dir"
 		end)
 		if isTargetDir then
 			return -1, "Is a directory: " .. target.virtualPath
@@ -1110,7 +1064,7 @@ function SyscallBridge.createOS(self: SyscallBridge): OSAPI
 		if not isParentDir then
 			return -1, "Parent directory does not exist"
 		end
-		if isRamfsPath(target.relCachePath) and #content <= MAX_DATA_LEN then
+		if bridge.vfs:isRamfsPath(target.relCachePath) and #content <= MAX_DATA_LEN then
 			local retVal = bridge:_invokeSyscall(SYSCALL_WRITE_FILE, target.relCachePath, content)
 			if retVal < 0 then
 				return -1, "Failed to write file (RAMFS full)"
@@ -1118,7 +1072,9 @@ function SyscallBridge.createOS(self: SyscallBridge): OSAPI
 			return retVal, nil
 		else
 			local ok, err = bridge:_runHostFs(function(): (boolean, any)
-				return pcall(bridge.adapter.fsWriteFile, targetHost, content)
+				return pcall(function()
+					bridge.vfs.driver:writeFile(targetHost, content)
+				end)
 			end)
 			if not ok then
 				return -1, tostring(err)
@@ -1136,15 +1092,15 @@ function SyscallBridge.createOS(self: SyscallBridge): OSAPI
 		writeFile = writeFileImpl,
 
 		appendFile = function(path: string, content: string): (boolean, string?)
-			if normalizeSystemPath(path) ~= nil then
-				return false, READONLY_ERR
-			end
-			local target = resolveVfsPath(bridge, bridge:_getCurrentCwd(), path)
+			local target = bridge.vfs:resolvePath(bridge:_getCurrentCwd(), path)
 			if not target.ok then
 				return false, target.err
 			end
-			if target.zone == "src" then
-				return false, READONLY_ERR
+			if target.zone == "unmapped" then
+				return false, VFS.NOT_FOUND_ERR
+			end
+			if target.readOnly or target.zone ~= "rw" then
+				return false, VFS.READONLY_ERR
 			end
 			local existing = osApi.readFile(path)
 			local newContent = if existing ~= nil then (existing .. content) else content
@@ -1156,45 +1112,31 @@ function SyscallBridge.createOS(self: SyscallBridge): OSAPI
 		end,
 
 		readFile = function(filename: string): string?
-			local target = resolveVfsPath(bridge, bridge:_getCurrentCwd(), filename)
-			if target.ok then
-				if target.zone == "cache" and target.hostPath ~= nil then
-					if isRamfsPath(target.relCachePath) then
-						local retVal, outData = bridge:_invokeSyscall(SYSCALL_READ_FILE, target.relCachePath, nil)
-						if retVal >= 0 then
-							return outData
-						end
-					end
-					local hostPath = target.hostPath
-					local hostContent = bridge:_runHostFs(function(): string?
-						if bridge.adapter.fsType(hostPath) == "file" then
-							return bridge.adapter.fsReadFile(hostPath)
-						end
-						return nil
-					end)
-					if hostContent ~= nil then
-						return hostContent
-					end
-				elseif target.zone == "src" and target.hostPath ~= nil then
-					local hostPath = target.hostPath
-					local srcContent = bridge:_runHostFs(function(): string?
-						if bridge.adapter.fsType(hostPath) == "file" then
-							return bridge.adapter.fsReadFile(hostPath)
-						end
-						return nil
-					end)
-					if srcContent ~= nil then
-						return srcContent
-					end
-				end
+			local target = bridge.vfs:resolvePath(bridge:_getCurrentCwd(), filename)
+			if not target.ok or target.zone == "unmapped" or target.zone == "virtual_dir" then
+				return nil
 			end
-			local sysPath = normalizeSystemPath(filename)
-			if sysPath ~= nil then
-				if bridge._systemFileCache[sysPath] ~= nil then
-					return bridge._systemFileCache[sysPath]
+			if target.zone == "rw" and target.hostPath ~= nil then
+				if bridge.vfs:isRamfsPath(target.relCachePath) then
+					local retVal, outData = bridge:_invokeSyscall(SYSCALL_READ_FILE, target.relCachePath, nil)
+					if retVal >= 0 then
+						return outData
+					end
 				end
+				local hostPath = target.hostPath
 				return bridge:_runHostFs(function(): string?
-					return bridge.adapter.fsReadFile(bridge.srcDir .. "/" .. sysPath)
+					if bridge.vfs.driver:getType(hostPath) == "file" then
+						return bridge.vfs.driver:readFile(hostPath)
+					end
+					return nil
+				end)
+			elseif target.zone == "ro" and target.hostPath ~= nil then
+				local hostPath = target.hostPath
+				return bridge:_runHostFs(function(): string?
+					if bridge.vfs.driver:getType(hostPath) == "file" then
+						return bridge.vfs.driver:readFile(hostPath)
+					end
+					return nil
 				end)
 			end
 			return nil
@@ -1203,8 +1145,8 @@ function SyscallBridge.createOS(self: SyscallBridge): OSAPI
 		listFiles = function(dir: string?): { string }
 			if dir ~= nil then
 				local cleaned = if string.sub(dir, -1) == "/" then string.sub(dir, 1, -2) else dir
-				if cleaned == "bin" or cleaned == "lib" or cleaned == "config" then
-					local cached: { string }? = bridge._systemDirCache[cleaned]
+				if cleaned == "bin" or cleaned == "/bin" then
+					local cached: { string }? = bridge._systemDirCache["bin"]
 					if cached ~= nil then
 						return table.clone(cached)
 					end
@@ -1235,9 +1177,6 @@ function SyscallBridge.createOS(self: SyscallBridge): OSAPI
 		end,
 
 		deleteFile = function(filename: string): boolean
-			if normalizeSystemPath(filename) ~= nil then
-				return false
-			end
 			local ok = osApi.remove(filename, false)
 			return ok
 		end,
@@ -1247,24 +1186,24 @@ function SyscallBridge.createOS(self: SyscallBridge): OSAPI
 		end,
 
 		chdir = function(path: string?): (boolean, string?)
-			local raw = if path == nil or #path == 0 then "~" else path
-			local target = resolveVfsPath(bridge, bridge:_getCurrentCwd(), raw)
+			local raw = if path == nil or #path == 0 then "/home" else path
+			local target = bridge.vfs:resolvePath(bridge:_getCurrentCwd(), raw)
 			if not target.ok then
 				return false, target.err
 			end
-			if target.zone == "root" then
-				bridge:_setCurrentCwd("/")
+			if target.zone == "virtual_dir" then
+				bridge:_setCurrentCwd(target.virtualPath)
 				return true, nil
 			end
-			if target.zone == "invalid" or target.hostPath == nil then
-				return false, "Directory not found: " .. raw
+			if target.zone == "unmapped" or target.hostPath == nil then
+				return false, VFS.NOT_FOUND_ERR
 			end
 			local hostPath = target.hostPath
 			local ftype = bridge:_runHostFs(function(): string?
-				return bridge.adapter.fsType(hostPath)
+				return bridge.vfs.driver:getType(hostPath)
 			end)
 			if ftype == nil then
-				return false, "Directory not found: " .. target.virtualPath
+				return false, VFS.NOT_FOUND_ERR
 			end
 			if ftype ~= "dir" then
 				return false, "Not a directory: " .. target.virtualPath
@@ -1275,37 +1214,38 @@ function SyscallBridge.createOS(self: SyscallBridge): OSAPI
 
 		listDir = function(path: string?): ({ DirEntry }?, string?)
 			local raw = if path == nil or #path == 0 then "." else path
-			local target = resolveVfsPath(bridge, bridge:_getCurrentCwd(), raw)
+			local target = bridge.vfs:resolvePath(bridge:_getCurrentCwd(), raw)
 			if not target.ok then
 				return nil, target.err
 			end
-			if target.zone == "root" then
-				return {
-					{ name = ".cache", type = "dir" },
-					{ name = "src", type = "dir" },
-				}, nil
+			if target.zone == "virtual_dir" then
+				local vEntries = bridge.vfs:getVirtualDirEntries(target.virtualPath)
+				return vEntries or {}, nil
 			end
-			if target.zone == "invalid" or target.hostPath == nil then
-				return nil, "Directory not found: " .. raw
+			if target.zone == "unmapped" or target.hostPath == nil then
+				return nil, VFS.NOT_FOUND_ERR
 			end
 			local hostPath = target.hostPath
-			local ftype, entries = bridge:_runHostFs(function(): (string?, { LuteAdapter.DirEntry }?)
-				local t = bridge.adapter.fsType(hostPath)
+			local ftype, entries = bridge:_runHostFs(function(): (string?, { DirEntry }?)
+				local t = bridge.vfs.driver:getType(hostPath)
 				if t ~= "dir" then
 					return t, nil
 				end
-				return t, bridge.adapter.fsListDirectory(hostPath)
+				return t, bridge.vfs.driver:listDirectory(hostPath)
 			end)
 			if ftype == nil then
-				return nil, "Directory not found: " .. target.virtualPath
+				return nil, VFS.NOT_FOUND_ERR
 			end
 			if ftype ~= "dir" then
 				return nil, "Not a directory: " .. target.virtualPath
 			end
 			local out: { DirEntry } = {}
 			if entries ~= nil then
+				local hideHomeLog = (target.virtualPath == "/home")
 				for _, e in entries do
-					table.insert(out, { name = e.name, type = e.type })
+					if not (hideHomeLog and e.name == "log") then
+						table.insert(out, { name = e.name, type = e.type })
+					end
 				end
 			end
 			table.sort(out, function(a: DirEntry, b: DirEntry): boolean
@@ -1320,29 +1260,34 @@ function SyscallBridge.createOS(self: SyscallBridge): OSAPI
 		end,
 
 		mkdir = function(path: string): (boolean, string?)
-			local target = resolveVfsPath(bridge, bridge:_getCurrentCwd(), path)
+			local target = bridge.vfs:resolvePath(bridge:_getCurrentCwd(), path)
 			if not target.ok then
 				return false, target.err
 			end
-			if target.zone == "src" then
-				return false, READONLY_ERR
+			if target.zone == "unmapped" then
+				return false, VFS.NOT_FOUND_ERR
 			end
-			if target.zone ~= "cache" or target.hostPath == nil or target.relCachePath == "" then
-				return false, "Permission denied (cannot create directory outside ~)"
+			if target.readOnly or target.zone ~= "rw" then
+				return false, VFS.READONLY_ERR
+			end
+			if target.hostPath == nil or target.isMountRoot then
+				return false, VFS.READONLY_ERR
 			end
 			local hostPath = target.hostPath
-			local parentHost = getParentHostPath(bridge, target)
+			local parentHost = bridge.vfs:getParentHostPath(target)
 			if parentHost == nil then
 				return false, "Parent directory does not exist"
 			end
 			local ok, errMsg = bridge:_runHostFs(function(): (boolean, string?)
-				if bridge.adapter.fsExists(hostPath) then
+				if bridge.vfs.driver:exists(hostPath) then
 					return false, "Already exists: " .. target.virtualPath
 				end
-				if bridge.adapter.fsType(parentHost) ~= "dir" then
+				if bridge.vfs.driver:getType(parentHost) ~= "dir" then
 					return false, "Parent directory does not exist"
 				end
-				local created, cerr = pcall(bridge.adapter.fsCreateDirectory, hostPath, false)
+				local created, cerr = pcall(function()
+					bridge.vfs.driver:createDirectory(hostPath, false)
+				end)
 				if not created then
 					return false, tostring(cerr)
 				end
@@ -1352,33 +1297,35 @@ function SyscallBridge.createOS(self: SyscallBridge): OSAPI
 		end,
 
 		rmdir = function(path: string): (boolean, string?)
-			local target = resolveVfsPath(bridge, bridge:_getCurrentCwd(), path)
+			local target = bridge.vfs:resolvePath(bridge:_getCurrentCwd(), path)
 			if not target.ok then
 				return false, target.err
 			end
-			if target.zone == "src" then
-				return false, READONLY_ERR
+			if target.zone == "unmapped" then
+				return false, VFS.NOT_FOUND_ERR
 			end
-			if target.zone ~= "cache" or target.hostPath == nil then
-				return false, "Permission denied (cannot remove directory outside ~)"
+			if target.readOnly or target.zone ~= "rw" then
+				return false, VFS.READONLY_ERR
 			end
-			if target.relCachePath == "" then
-				return false, "Permission denied (cannot remove home directory)"
+			if target.isMountRoot or target.hostPath == nil then
+				return false, "Permission denied (cannot remove mount point)"
 			end
 			local hostPath = target.hostPath
 			local ok, errMsg = bridge:_runHostFs(function(): (boolean, string?)
-				local ftype = bridge.adapter.fsType(hostPath)
+				local ftype = bridge.vfs.driver:getType(hostPath)
 				if ftype == nil then
-					return false, "Directory not found: " .. target.virtualPath
+					return false, VFS.NOT_FOUND_ERR
 				end
 				if ftype ~= "dir" then
 					return false, "Not a directory: " .. target.virtualPath
 				end
-				local entries = bridge.adapter.fsListDirectory(hostPath)
+				local entries = bridge.vfs.driver:listDirectory(hostPath)
 				if #entries > 0 then
 					return false, "Directory not empty: " .. target.virtualPath .. " (use 'rm -r' to remove)"
 				end
-				local removed, rerr = pcall(bridge.adapter.fsRemoveDirectory, hostPath, false)
+				local removed, rerr = pcall(function()
+					bridge.vfs.driver:removeDirectory(hostPath, false)
+				end)
 				if not removed then
 					return false, tostring(rerr)
 				end
@@ -1388,31 +1335,31 @@ function SyscallBridge.createOS(self: SyscallBridge): OSAPI
 		end,
 
 		remove = function(path: string, recursive: boolean?): (boolean, string?)
-			local target = resolveVfsPath(bridge, bridge:_getCurrentCwd(), path)
+			local target = bridge.vfs:resolvePath(bridge:_getCurrentCwd(), path)
 			if not target.ok then
 				return false, target.err
 			end
-			if target.zone == "src" then
-				return false, READONLY_ERR
+			if target.zone == "unmapped" then
+				return false, VFS.NOT_FOUND_ERR
 			end
-			if target.zone ~= "cache" or target.hostPath == nil then
-				return false, "Permission denied (cannot delete outside ~)"
+			if target.readOnly or target.zone ~= "rw" then
+				return false, VFS.READONLY_ERR
 			end
-			if target.relCachePath == "" then
-				return false, "Permission denied (cannot delete home directory)"
+			if target.isMountRoot or target.hostPath == nil then
+				return false, "Permission denied (cannot delete mount point)"
 			end
 			local hostPath = target.hostPath
 			local ftype = bridge:_runHostFs(function(): string?
-				return bridge.adapter.fsType(hostPath)
+				return bridge.vfs.driver:getType(hostPath)
 			end)
 			if ftype == nil then
-				if isRamfsPath(target.relCachePath) then
+				if bridge.vfs:isRamfsPath(target.relCachePath) then
 					local retVal = bridge:_invokeSyscall(SYSCALL_DELETE_FILE, target.relCachePath, nil)
 					if retVal == 0 then
 						return true, nil
 					end
 				end
-				return false, "File or directory not found: " .. target.virtualPath
+				return false, VFS.NOT_FOUND_ERR
 			end
 			if ftype == "dir" then
 				if not recursive then
@@ -1430,19 +1377,23 @@ function SyscallBridge.createOS(self: SyscallBridge): OSAPI
 					end
 				end
 				local ok, err = bridge:_runHostFs(function(): (boolean, any)
-					return pcall(bridge.adapter.fsRemoveDirectory, hostPath, true)
+					return pcall(function()
+						bridge.vfs.driver:removeDirectory(hostPath, true)
+					end)
 				end)
 				if not ok then
 					return false, tostring(err)
 				end
 				return true, nil
 			else
-				if isRamfsPath(target.relCachePath) then
+				if bridge.vfs:isRamfsPath(target.relCachePath) then
 					bridge:_invokeSyscall(SYSCALL_DELETE_FILE, target.relCachePath, nil)
 				end
 				local ok, err = bridge:_runHostFs(function(): (boolean, any)
-					if bridge.adapter.fsExists(hostPath) then
-						return pcall(bridge.adapter.fsRemove, hostPath)
+					if bridge.vfs.driver:exists(hostPath) then
+						return pcall(function()
+							bridge.vfs.driver:remove(hostPath)
+						end)
 					end
 					return true, nil
 				end)
@@ -1455,23 +1406,23 @@ function SyscallBridge.createOS(self: SyscallBridge): OSAPI
 
 		copy = function(src: string, dest: string): (boolean, string?)
 			local cwd = bridge:_getCurrentCwd()
-			local srcTarget = resolveVfsPath(bridge, cwd, src)
+			local srcTarget = bridge.vfs:resolvePath(cwd, src)
 			if not srcTarget.ok then
 				return false, srcTarget.err
 			end
-			if srcTarget.zone == "root" or srcTarget.zone == "invalid" or srcTarget.hostPath == nil then
-				return false, "Source not found: " .. src
+			if srcTarget.zone == "virtual_dir" or srcTarget.zone == "unmapped" or srcTarget.hostPath == nil then
+				return false, VFS.NOT_FOUND_ERR
 			end
 			local srcHost = srcTarget.hostPath
 			local srcType, content = bridge:_runHostFs(function(): (string?, string?)
-				local t = bridge.adapter.fsType(srcHost)
+				local t = bridge.vfs.driver:getType(srcHost)
 				if t == "file" then
-					return t, bridge.adapter.fsReadFile(srcHost)
+					return t, bridge.vfs.driver:readFile(srcHost)
 				end
 				return t, nil
 			end)
 			if srcType == nil then
-				return false, "Source not found: " .. srcTarget.virtualPath
+				return false, VFS.NOT_FOUND_ERR
 			end
 			if srcType == "dir" then
 				return false, "Source is a directory (only file copy is supported): " .. srcTarget.virtualPath
@@ -1480,32 +1431,32 @@ function SyscallBridge.createOS(self: SyscallBridge): OSAPI
 				return false, "Failed to read source file: " .. srcTarget.virtualPath
 			end
 
-			local destTarget = resolveVfsPath(bridge, cwd, dest)
+			local destTarget = bridge.vfs:resolvePath(cwd, dest)
 			if not destTarget.ok then
 				return false, destTarget.err
 			end
-			if destTarget.zone == "src" then
-				return false, READONLY_ERR
+			if destTarget.zone == "unmapped" then
+				return false, VFS.NOT_FOUND_ERR
 			end
-			if destTarget.zone ~= "cache" or destTarget.hostPath == nil then
-				return false, "Permission denied (cannot copy outside ~)"
+			if destTarget.readOnly or destTarget.zone ~= "rw" or destTarget.hostPath == nil then
+				return false, VFS.READONLY_ERR
 			end
 			local destHost = destTarget.hostPath
 			local isDestDir = bridge:_runHostFs(function(): boolean
-				return bridge.adapter.fsType(destHost) == "dir"
+				return bridge.vfs.driver:getType(destHost) == "dir"
 			end)
 			if isDestDir then
 				local baseName = srcTarget.segments[#srcTarget.segments]
 				local nextSegs = table.clone(destTarget.segments)
 				table.insert(nextSegs, baseName)
-				destTarget = buildVfsTargetFromSegments(bridge, nextSegs)
+				destTarget = bridge.vfs:buildTargetFromSegments(nextSegs)
 			end
-			local parentHost = getParentHostPath(bridge, destTarget)
+			local parentHost = bridge.vfs:getParentHostPath(destTarget)
 			if parentHost == nil then
 				return false, "Destination parent directory does not exist"
 			end
 			local isParentDir = bridge:_runHostFs(function(): boolean
-				return bridge.adapter.fsType(parentHost) == "dir"
+				return bridge.vfs.driver:getType(parentHost) == "dir"
 			end)
 			if not isParentDir then
 				return false, "Destination parent directory does not exist"
@@ -1519,61 +1470,61 @@ function SyscallBridge.createOS(self: SyscallBridge): OSAPI
 
 		move = function(src: string, dest: string): (boolean, string?)
 			local cwd = bridge:_getCurrentCwd()
-			local srcTarget = resolveVfsPath(bridge, cwd, src)
+			local srcTarget = bridge.vfs:resolvePath(cwd, src)
 			if not srcTarget.ok then
 				return false, srcTarget.err
 			end
-			if srcTarget.zone == "src" then
-				return false, READONLY_ERR
+			if srcTarget.zone == "unmapped" then
+				return false, VFS.NOT_FOUND_ERR
 			end
-			if srcTarget.zone ~= "cache" or srcTarget.hostPath == nil then
-				return false, "Permission denied (cannot move outside ~)"
+			if srcTarget.readOnly or srcTarget.zone ~= "rw" or srcTarget.hostPath == nil then
+				return false, VFS.READONLY_ERR
 			end
-			if srcTarget.relCachePath == "" then
-				return false, "Permission denied (cannot move home directory)"
+			if srcTarget.isMountRoot then
+				return false, "Permission denied (cannot move mount point)"
 			end
 			local srcHost = srcTarget.hostPath
 			local srcType, content = bridge:_runHostFs(function(): (string?, string?)
-				local t = bridge.adapter.fsType(srcHost)
+				local t = bridge.vfs.driver:getType(srcHost)
 				if t == "file" then
-					return t, bridge.adapter.fsReadFile(srcHost)
+					return t, bridge.vfs.driver:readFile(srcHost)
 				end
 				return t, nil
 			end)
 			if srcType == nil then
-				return false, "Source not found: " .. srcTarget.virtualPath
+				return false, VFS.NOT_FOUND_ERR
 			end
 
-			local destTarget = resolveVfsPath(bridge, cwd, dest)
+			local destTarget = bridge.vfs:resolvePath(cwd, dest)
 			if not destTarget.ok then
 				return false, destTarget.err
 			end
-			if destTarget.zone == "src" then
-				return false, READONLY_ERR
+			if destTarget.zone == "unmapped" then
+				return false, VFS.NOT_FOUND_ERR
 			end
-			if destTarget.zone ~= "cache" or destTarget.hostPath == nil then
-				return false, "Permission denied (cannot move outside ~)"
+			if destTarget.readOnly or destTarget.zone ~= "rw" or destTarget.hostPath == nil then
+				return false, VFS.READONLY_ERR
 			end
 			local initialDestHost = destTarget.hostPath
 			local isDestDir = bridge:_runHostFs(function(): boolean
-				return bridge.adapter.fsType(initialDestHost) == "dir"
+				return bridge.vfs.driver:getType(initialDestHost) == "dir"
 			end)
 			if isDestDir then
 				local baseName = srcTarget.segments[#srcTarget.segments]
 				local nextSegs = table.clone(destTarget.segments)
 				table.insert(nextSegs, baseName)
-				destTarget = buildVfsTargetFromSegments(bridge, nextSegs)
+				destTarget = bridge.vfs:buildTargetFromSegments(nextSegs)
 			end
-			if destTarget.hostPath == nil or destTarget.relCachePath == "" then
+			if destTarget.hostPath == nil or destTarget.isMountRoot then
 				return false, "Invalid destination"
 			end
 			local destHost = destTarget.hostPath
-			local parentHost = getParentHostPath(bridge, destTarget)
+			local parentHost = bridge.vfs:getParentHostPath(destTarget)
 			if parentHost == nil then
 				return false, "Destination parent directory does not exist"
 			end
 			local isParentDir = bridge:_runHostFs(function(): boolean
-				return bridge.adapter.fsType(parentHost) == "dir"
+				return bridge.vfs.driver:getType(parentHost) == "dir"
 			end)
 			if not isParentDir then
 				return false, "Destination parent directory does not exist"
@@ -1583,25 +1534,31 @@ function SyscallBridge.createOS(self: SyscallBridge): OSAPI
 			end
 
 			if srcType == "file" then
-				if isRamfsPath(srcTarget.relCachePath) then
+				if bridge.vfs:isRamfsPath(srcTarget.relCachePath) then
 					bridge:_invokeSyscall(SYSCALL_DELETE_FILE, srcTarget.relCachePath, nil)
 				end
-				if isRamfsPath(destTarget.relCachePath) and content ~= nil and #content <= MAX_DATA_LEN then
+				if bridge.vfs:isRamfsPath(destTarget.relCachePath) and content ~= nil and #content <= MAX_DATA_LEN then
 					local retVal = bridge:_invokeSyscall(SYSCALL_WRITE_FILE, destTarget.relCachePath, content)
 					if retVal < 0 then
 						return false, "Failed to move file (RAMFS full)"
 					end
 					bridge:_runHostFs(function()
-						if bridge.adapter.fsExists(srcHost) then
-							pcall(bridge.adapter.fsRemove, srcHost)
+						if bridge.vfs.driver:exists(srcHost) then
+							pcall(function()
+								bridge.vfs.driver:remove(srcHost)
+							end)
 						end
 					end)
 				else
 					local ok, err = bridge:_runHostFs(function(): (boolean, any)
-						if bridge.adapter.fsExists(srcHost) then
-							return pcall(bridge.adapter.fsMove, srcHost, destHost)
+						if bridge.vfs.driver:exists(srcHost) then
+							return pcall(function()
+								bridge.vfs.driver:move(srcHost, destHost)
+							end)
 						elseif content ~= nil then
-							return pcall(bridge.adapter.fsWriteFile, destHost, content)
+							return pcall(function()
+								bridge.vfs.driver:writeFile(destHost, content)
+							end)
 						end
 						return true, nil
 					end)
@@ -1612,7 +1569,9 @@ function SyscallBridge.createOS(self: SyscallBridge): OSAPI
 				return true, nil
 			else
 				local ok, err = bridge:_runHostFs(function(): (boolean, any)
-					return pcall(bridge.adapter.fsMove, srcHost, destHost)
+					return pcall(function()
+						bridge.vfs.driver:move(srcHost, destHost)
+					end)
 				end)
 				if not ok then
 					return false, tostring(err)
@@ -1666,6 +1625,31 @@ function SyscallBridge.createOS(self: SyscallBridge): OSAPI
 				error("OS.getpid() must be invoked inside an app coroutine")
 			end
 			return pid
+		end,
+
+		isBackground = function(): boolean
+			local co = coroutine.running()
+			local pid: number? = if co ~= nil then bridge._threadToPid[co] else nil
+			if pid == nil then
+				error("OS.isBackground() must be invoked inside an app coroutine")
+			end
+			local proc: Process? = bridge._processes[pid]
+			if proc == nil then
+				error("Process not found")
+			end
+			return proc.isBackground
+		end,
+
+		isPiped = function(): boolean
+			local co = coroutine.running()
+			local pid: number? = if co ~= nil then bridge._threadToPid[co] else nil
+			if pid ~= nil then
+				local proc: Process? = bridge._processes[pid]
+				if proc ~= nil then
+					return proc.isPiped
+				end
+			end
+			return false
 		end,
 
 		ps = function(): { ProcessInfo }
@@ -1815,6 +1799,7 @@ function SyscallBridge.createOS(self: SyscallBridge): OSAPI
 
 			local prevStdoutHandler = proc.stdoutHandler
 			local prevStdinQueue = proc.stdinQueue
+			local prevIsPiped = proc.isPiped
 			local capturedLines: { string } = {}
 
 			if captureStdout then
@@ -1830,11 +1815,15 @@ function SyscallBridge.createOS(self: SyscallBridge): OSAPI
 
 			if stdinText ~= nil then
 				proc.stdinQueue = splitStdinLines(stdinText)
+				proc.isPiped = true
+			else
+				proc.isPiped = false
 			end
 
 			local ok, err = pcall(fn)
 			proc.stdoutHandler = prevStdoutHandler
 			proc.stdinQueue = prevStdinQueue
+			proc.isPiped = prevIsPiped
 
 			if not ok then
 				error(err)
@@ -1844,6 +1833,18 @@ function SyscallBridge.createOS(self: SyscallBridge): OSAPI
 
 		uptime = function(): number
 			return bridge.adapter.clock() - bridge._bootTime
+		end,
+
+		log = function(level: string, tag: string, message: string)
+			bridge:log(level, tag, message)
+		end,
+
+		_drainLogs = function(): { string }
+			return bridge:_drainLogs()
+		end,
+
+		_peekLogs = function(): { string }
+			return bridge:_peekLogs()
 		end,
 	}
 
@@ -1902,6 +1903,7 @@ function SyscallBridge.runScript(self: SyscallBridge, codeString: string, chunkN
 		if callerProc ~= nil then
 			childProc.stdoutHandler = callerProc.stdoutHandler
 			childProc.stdinQueue = callerProc.stdinQueue
+			childProc.isPiped = callerProc.isPiped
 			callerProc.status = "EXEC_WAIT"
 		end
 		local ok, err = coroutine.yield(EXEC_WAIT_TOKEN)
@@ -1936,6 +1938,24 @@ function SyscallBridge.runScript(self: SyscallBridge, codeString: string, chunkN
 end
 
 
+function SyscallBridge.shutdown(self: SyscallBridge)
+	local anySelf: any = self
+	anySelf._shutdownRequested = true
+	local runningCo = coroutine.running()
+	for pid, proc in anySelf._processes do
+		if proc.co ~= runningCo and coroutine.status(proc.co) ~= "dead" then
+			pcall(coroutine.close, proc.co)
+		end
+		proc.status = "DEAD"
+	end
+	table.clear(anySelf._readyQueue)
+	table.clear(anySelf._sleepingQueue)
+	table.clear(anySelf._inputWaitQueue)
+	table.clear(anySelf._syscallQueue)
+	table.clear(anySelf._hostFsQueue)
+	anySelf._activeSyscall = nil
+end
+
 function SyscallBridge.run(self: SyscallBridge)
 	local anySelf: any = self
 	anySelf._readerStopped = false
@@ -1955,7 +1975,7 @@ function SyscallBridge.run(self: SyscallBridge)
 		return false
 	end
 
-	while #anySelf._readyQueue > 0 or #anySelf._sleepingQueue > 0 or anySelf._activeSyscall ~= nil or hasLiveApps() do
+	while (not anySelf._shutdownRequested) and (#anySelf._readyQueue > 0 or #anySelf._sleepingQueue > 0 or anySelf._activeSyscall ~= nil or hasLiveApps()) do
 		-- 0. Wake up any sleeping processes whose timer has expired
 		local now = os.clock()
 		for i = #anySelf._sleepingQueue, 1, -1 do
@@ -2001,6 +2021,7 @@ function SyscallBridge.run(self: SyscallBridge)
 
 			if not ok then
 				print("[Kernel/App Error] " .. tostring(yieldVal))
+				anySelf:log("ERROR", "kernel", string.format("PID %d (%s) crashed: %s", proc.pid, proc.name, tostring(yieldVal)))
 				proc.status = "DEAD"
 				if proc.parentWaiterPid ~= nil then
 					anySelf:_wakeParent(proc, false, tostring(yieldVal))
@@ -2129,7 +2150,7 @@ function SyscallBridge.run(self: SyscallBridge)
 			if active.syscallId == SYSCALL_READ_FILE and retVal >= 0 then
 				outData = readBytes(self.bus, BRIDGE_DATA_BUF, retVal)
 			elseif active.syscallId == SYSCALL_LIST_FILES and retVal >= 0 then
-				outData = readNullTerminatedString(self.bus, BRIDGE_DATA_BUF, 4096)
+				outData = readNullTerminatedString(self.bus, BRIDGE_DATA_BUF, 19968)
 			end
 
 			-- Reset mailbox status to IDLE before resuming app coroutine
@@ -2141,6 +2162,10 @@ function SyscallBridge.run(self: SyscallBridge)
 				activeProc.status = "READY"
 				activeProc.resumeArgs = { retVal, outData }
 				table.insert(anySelf._readyQueue, active.pid)
+			end
+
+			if active.syscallId == SYSCALL_WRITE_FILE or active.syscallId == SYSCALL_DELETE_FILE then
+				anySelf:_checkDiskThreshold()
 			end
 
 			-- Dispatch next queued syscall sequentially
@@ -2231,11 +2256,19 @@ function SyscallBridge.run(self: SyscallBridge)
 	end
 end
 
-function SyscallBridge.runStartupApps(self: SyscallBridge, osApi: OSAPI?)
+function SyscallBridge.runStartupApps(self: SyscallBridge, osApi: OSAPI?): { { name: string, pid: number } }
 	local api = osApi or self:createOS()
-	local startupContent = self.adapter.fsReadFile(self.srcDir .. "/config/startup.txt")
+	local launched: { { name: string, pid: number } } = {}
+	local startupContent = api.readFile("/home/startup.txt")
 	if startupContent == nil then
-		return
+		local defaultContent = self.fsDriver:readFile(self.srcDir .. "/config/startup.txt")
+		if defaultContent ~= nil then
+			api.writeFile("/home/startup.txt", defaultContent)
+			startupContent = defaultContent
+		end
+	end
+	if startupContent == nil then
+		return launched
 	end
 	local normalized = string.gsub(startupContent, "\r\n", "\n")
 	for rawLine in string.gmatch(normalized, "([^\n]+)") do
@@ -2245,11 +2278,15 @@ function SyscallBridge.runStartupApps(self: SyscallBridge, osApi: OSAPI?)
 			local pid, err = api.spawn(line, true)
 			if pid == nil then
 				self.onPrint(string.format("[STARTUP] Failed to launch '%s': %s", line, tostring(err)))
-			elseif self.debug then
-				self.onPrint(string.format("[STARTUP] Launched '%s' (PID %d)", line, pid))
+			else
+				table.insert(launched, { name = line, pid = pid })
+				if self.debug then
+					self.onPrint(string.format("[STARTUP] Launched '%s' (PID %d)", line, pid))
+				end
 			end
 		end
 	end
+	return launched
 end
 
 return SyscallBridge

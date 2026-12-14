@@ -10,8 +10,8 @@ local function printHelp(OS: OSAPI)
 	OS.print("Available commands:")
 	OS.print("  help                  - Show this help message")
 	OS.print("  pwd                   - Print current working directory")
-	OS.print("  cd [path]             - Change directory (default: ~)")
-	OS.print("  ls [path]             - List directory contents")
+	OS.print("  cd [path]             - Change directory (default: /home)")
+	OS.print("  ls [-a] [path]        - List directory contents")
 	OS.print("  mkdir <path>          - Create a new directory")
 	OS.print("  rmdir <path>          - Remove an empty directory")
 	OS.print("  rm [-r] <path>        - Delete a file (or directory with -r)")
@@ -222,7 +222,7 @@ local function executeRunLine(OS: OSAPI, rawArgLine: string, isFallback: boolean
 		end
 	else
 		local ok, err = OS.exec(filename, table.unpack(appArgs))
-		if not ok and err ~= "Stopped by q" then
+		if not ok and err ~= "Stopped by q" and err ~= "Interrupted by user (Ctrl+K)" then
 			if isFallback and err == notFoundMsg then
 				OS.print("Command not found: " .. filename)
 			else
@@ -258,18 +258,34 @@ local function executeSingleCommand(OS: OSAPI, segment: string): boolean
 		end
 	elseif cmd == "ls" then
 		local tokens = splitTokens(rest)
-		local target = tokens[1]
+		local showAll = false
+		local target: string? = nil
+		for _, tok in tokens do
+			if tok == "-a" then
+				showAll = true
+			elseif target == nil then
+				target = tok
+			end
+		end
 		local entries, err = OS.listDir(target)
 		if entries == nil then
 			OS.print("Error: " .. tostring(err))
-		elseif #entries == 0 then
-			OS.print("(empty)")
 		else
+			local visible: { OS.DirEntry } = {}
 			for _, entry in entries do
-				if entry.type == "dir" then
-					OS.print(entry.name .. "/")
-				else
-					OS.print(entry.name)
+				if showAll or string.sub(entry.name, 1, 1) ~= "." then
+					table.insert(visible, entry)
+				end
+			end
+			if #visible == 0 then
+				OS.print("(empty)")
+			else
+				for _, entry in visible do
+					if entry.type == "dir" then
+						OS.print(entry.name .. "/")
+					else
+						OS.print(entry.name)
+					end
 				end
 			end
 		end
@@ -344,7 +360,17 @@ local function executeSingleCommand(OS: OSAPI, segment: string): boolean
 		local tokens = splitTokens(rest)
 		local filename = tokens[1]
 		if not filename or filename == "" then
-			OS.print("Usage: cat <filename>")
+			if OS.isPiped() then
+				while true do
+					local line = OS.readLine()
+					if line == nil then
+						break
+					end
+					OS.print(line)
+				end
+			else
+				OS.print("Usage: cat <filename>")
+			end
 			return true
 		end
 		local content = OS.readFile(filename)
@@ -397,7 +423,6 @@ local function executeSingleCommand(OS: OSAPI, segment: string): boolean
 			OS.print(string.format("Failed to kill process %d (protected or not found)", pid))
 		end
 	elseif cmd == "exit" then
-		OS.print("Bye.")
 		return false
 	else
 		executeRunLine(OS, trimmed, true)
