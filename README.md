@@ -28,7 +28,7 @@ More than just a command shell, Kelu aims to be a self-contained runtime environ
 3. Have fun!
 
 ```bash
-git clone [https://github.com/0a-r4/Kelu.git](https://github.com/0a-r4/Kelu.git)
+git clone https://github.com/0a-r4/Kelu.git
 cd kelu
 lute run src/firmware/main.luau
 ```
